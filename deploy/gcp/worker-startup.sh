@@ -106,7 +106,9 @@ cleanup_issue() {
 # arvo.db record (`arvo build-db` merges them). Failures go to patches_failed/ so reruns skip them.
 locate_one() {
     local id=$1 out=/data/results/$1 status=failed
-    gcloud storage ls "gs://$BUCKET/patches/$id.json" "gs://$BUCKET/patches_failed/$id.json" >/dev/null 2>&1 && return 0
+    # Skip if either record exists (one `ls` over both URLs fails unless *both* exist)
+    gcloud storage ls "gs://$BUCKET/patches/$id.json" >/dev/null 2>&1 && return 0
+    gcloud storage ls "gs://$BUCKET/patches_failed/$id.json" >/dev/null 2>&1 && return 0
     mkdir -p "$out"
     local start=$(date -u +%FT%TZ)
     flock /run/arvo-gate.lock true
@@ -114,6 +116,8 @@ locate_one() {
     ( cd /data && timeout "$ISSUE_TIMEOUT" /src/arvo_venv/bin/arvo locate "$id" --image-prefix "$IMAGE_PREFIX" --out "$out/record.json" ) > "$out/locate.log" 2>&1
     local rc=$?
     cp -r /src/ARVO/arvo/Log/bisect/"$id" "$out/bisect" 2>/dev/null
+    mkdir -p "$out/compile" && cp /src/ARVO/arvo/CrashLog/"${id}"_Compile_*.log "$out/compile/" 2>/dev/null  # per-step build logs
+    rm -rf /src/ARVO/arvo/Log/bisect/"$id"
     grep -hF "$id" /src/ARVO/arvo/_CrashLOGs /src/ARVO/arvo/Log/_Event.log > "$out/diagnostics.txt" 2>/dev/null
     gcloud storage cp -r "$out" "gs://$BUCKET/logs-locate/" >/dev/null 2>&1
     if [ $rc -eq 0 ] && [ -s "$out/record.json" ]; then

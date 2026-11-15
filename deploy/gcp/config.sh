@@ -8,7 +8,8 @@ fi
 REGION=${REGION:-asia-south1}          # Mumbai: all ARVO resources stay in India
 ZONE=${ZONE:-asia-south1-a}
 AR_REPO=${AR_REPO:-arvo}
-AR_HOST="$REGION-docker.pkg.dev"
+AR_REGION=${AR_REGION:-asia-south1}    # registry + bucket stay in Mumbai even when workers run elsewhere
+AR_HOST="$AR_REGION-docker.pkg.dev"
 BUCKET=${BUCKET:-$PROJECT_ID-arvo}
 SA_NAME=${SA_NAME:-arvo-worker}
 SA_EMAIL="$SA_NAME@$PROJECT_ID.iam.gserviceaccount.com"

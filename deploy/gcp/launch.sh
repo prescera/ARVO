@@ -4,7 +4,8 @@
 #   deploy/gcp/launch.sh pilot 50          # reproduce: 1 VM, random sample of 50 IDs
 #   deploy/gcp/launch.sh full 8            # reproduce: 8 VMs over all IDs (input/ids.txt)
 #   deploy/gcp/launch.sh locate-pilot 20   # locate: 1 VM, 20 random reproduced IDs
-#   deploy/gcp/launch.sh locate 8          # locate: 8 VMs over all reproduced IDs
+#   deploy/gcp/launch.sh locate 4 1        # locate wave 1: 4 VMs over reproduced IDs so far
+#   deploy/gcp/launch.sh locate 8 2        # locate wave 2: 8 VMs over IDs reproduced since wave 1
 # The locate modes take their IDs from gs://$BUCKET/results/ (status "reproduced") at launch time.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -27,8 +28,15 @@ case "$KIND" in
         MODE=locate; IDS_OBJ=locate-pilot-ids.txt; VMS=1
         reproduced_ids | shuf -n "$N" --random-source=<(yes) | gcloud storage cp - "gs://$BUCKET/input/$IDS_OBJ" ;;
     locate)
-        MODE=locate; IDS_OBJ=locate-ids.txt; VMS=$N
-        reproduced_ids | gcloud storage cp - "gs://$BUCKET/input/$IDS_OBJ" ;;
+        # Optional 3rd arg: wave number. Each wave gets only reproduced IDs not listed in an
+        # earlier wave, so later waves never overlap work still running on earlier VMs.
+        MODE=locate; WAVE=${3:-1}; IDS_OBJ=locate-ids-w$WAVE.txt; VMS=$N; KIND=locate-w$WAVE
+        PREV=$(for f in $(gcloud storage ls "gs://$BUCKET/input/locate-ids-w*.txt" 2>/dev/null | grep -v "w$WAVE.txt"); do gcloud storage cat "$f"; done)
+        # STEAL=1: after the new IDs, also take earlier waves' IDs in reverse order, so these VMs
+        # work towards the earlier VMs (which go forwards) and the two meet in the middle.
+        { reproduced_ids | grep -vxF -f <(echo "$PREV"; echo "__none__") || true
+          if [ "${STEAL:-0}" = 1 ]; then echo "$PREV" | grep . | tac || true; fi; } | gcloud storage cp - "gs://$BUCKET/input/$IDS_OBJ"
+        echo "wave $WAVE: $(gcloud storage cat "gs://$BUCKET/input/$IDS_OBJ" | wc -l) IDs" ;;
     *) echo "unknown kind $KIND"; exit 1 ;;
 esac
 

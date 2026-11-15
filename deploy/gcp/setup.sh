@@ -14,20 +14,20 @@ gcloud services enable compute.googleapis.com artifactregistry.googleapis.com \
     storage.googleapis.com logging.googleapis.com
 
 # Image registry for vul/fix images
-gcloud artifacts repositories describe "$AR_REPO" --location "$REGION" >/dev/null 2>&1 ||
+gcloud artifacts repositories describe "$AR_REPO" --location "$AR_REGION" >/dev/null 2>&1 ||
     gcloud artifacts repositories create "$AR_REPO" --repository-format=docker \
-        --location "$REGION" --description "ARVO reproducible vulnerability images"
+        --location "$AR_REGION" --description "ARVO reproducible vulnerability images"
 
 # Bucket for code, metadata, per-issue results and logs
 gcloud storage buckets describe "gs://$BUCKET" >/dev/null 2>&1 ||
-    gcloud storage buckets create "gs://$BUCKET" --location "$REGION" --uniform-bucket-level-access
+    gcloud storage buckets create "gs://$BUCKET" --location "$AR_REGION" --uniform-bucket-level-access
 
 # Worker service account (least privilege)
 gcloud iam service-accounts describe "$SA_EMAIL" >/dev/null 2>&1 ||
     gcloud iam service-accounts create "$SA_NAME" --display-name "ARVO worker"
 # A new service account takes a while to become visible to IAM, so retry the grants
 retry() { for i in 1 2 3 4 5 6; do "$@" >/dev/null && return 0; sleep $((i * 10)); done; return 1; }
-retry gcloud artifacts repositories add-iam-policy-binding "$AR_REPO" --location "$REGION" \
+retry gcloud artifacts repositories add-iam-policy-binding "$AR_REPO" --location "$AR_REGION" \
     --member "serviceAccount:$SA_EMAIL" --role roles/artifactregistry.writer
 retry gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
     --member "serviceAccount:$SA_EMAIL" --role roles/storage.objectAdmin

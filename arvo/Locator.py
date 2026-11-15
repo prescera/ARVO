@@ -382,6 +382,17 @@ def checkIfSubmodule(diff_file):
         return diff_ctx
     else:
         return False
+# Self-hosted GitLab instances (commit pages at <repo>/-/commit/<sha>)
+GITLAB_HOSTS = {"code.videolan.org", "gitlab.freedesktop.org", "gitlab.gnome.org", "invent.kde.org",
+                "salsa.debian.org", "gitlab.xiph.org", "gitlab.isc.org", "gitlab.winehq.org",
+                "foss.heptapod.net"}
+# Other self-hosted repos: repo address -> commit page prefix
+COMMIT_URL_PREFIX = {
+    "https://git.qemu.org/git/qemu.git": "https://gitlab.com/qemu-project/qemu/-/commit/",
+    "https://w1.fi/hostap.git": "https://w1.fi/cgit/hostap/commit/?id=",
+    "https://git.libssh.org/projects/libssh.git": "https://git.libssh.org/projects/libssh.git/commit/?id=",
+    "git://thekelleys.org.uk/dnsmasq.git": "https://thekelleys.org.uk/gitweb/?p=dnsmasq.git;a=commitdiff;h=",
+}
 def reportFix(repo,commit):
     if repo.startswith("https://github.com") or repo.startswith("http://github.com"):
         repo = repo[:-4] if repo.endswith(".git") else repo
@@ -404,8 +415,10 @@ def reportFix(repo,commit):
         repo = 'https://github.com/ArtifexSoftware/ghostpdl/commit/'
     elif repo == "git://git.ghostscript.com/mupdf.git":
         repo = 'https://github.com/ArtifexSoftware/mupdf/commit/'
-    elif repo == 'git://thekelleys.org.uk/dnsmasq.git':
-        repo = repo+" -> "
+    elif repo in COMMIT_URL_PREFIX:
+        repo = COMMIT_URL_PREFIX[repo]
+    elif re.match(r"git://code\.qt\.io/qt/[\w.-]+\.git$", repo):
+        repo = "https://code.qt.io/cgit/" + repo[len("git://code.qt.io/"):] + "/commit/?id="
     elif repo == "git://sourceware.org/git/binutils-gdb.git":
         repo = 'https://github.com/bminor/binutils-gdb/commit/'
     elif repo == "git://w1.fi/srv/git/hostap.git":
@@ -430,6 +443,9 @@ def reportFix(repo,commit):
         repo = 'https://invent.kde.org/frameworks/extra-cmake-modules/-/commit/'
     elif repo == 'git://git.ghostscript.com/jbig2dec.git':
         repo = 'https://github.com/ArtifexSoftware/jbig2dec/commit/'
+    elif urllib.parse.urlparse(repo).netloc in GITLAB_HOSTS:
+        repo = repo[:-4] if repo.endswith(".git") else repo.rstrip("/")
+        repo += "/-/commit/"
     res = repo + commit
     if ".googlesource.com" in res:
         res+="%5E%21/"
@@ -899,6 +915,8 @@ def locate_record(localId, image_prefix):
     r = subprocess.run(["docker", "run", "--rm", fix, "grep", "-oP", "-m1", r"/out/\K\S+", "/bin/arvo"],
                        capture_output=True, text=True)
     rec['fuzz_target'] = r.stdout.strip() if r.returncode == 0 else "FAILED_TO_GET"
+    # Pull first so docker's pull progress does not end up in the crash output
+    subprocess.run(["docker", "pull", "-q", vul], capture_output=True)
     try:
         r = subprocess.run(["docker", "run", "--rm", vul, "arvo"], capture_output=True, timeout=600)
         rec['crash_output'] = (r.stdout + r.stderr).decode("utf-8", errors="replace")
@@ -910,11 +928,22 @@ def locate_record(localId, image_prefix):
 DB_COLUMNS = ["localId", "project", "reproduced", "reproducer_vul", "reproducer_fix", "patch_located",
     "patch_url", "verified", "fuzz_target", "fuzz_engine", "sanitizer", "crash_type", "crash_output",
     "severity", "report", "fix_commit", "language", "repo_addr", "submodule_bug"]
+_PULL_NOISE = re.compile(r"[^\n]*(Unable to find image '[^']*' locally|: Pulling from |"
+                         r"^[0-9a-f]{12}: (Pulling fs layer|Waiting|Verifying Checksum|Download complete|"
+                         r"Pull complete|Already exists)|^Digest: sha256:|^Status: Downloaded newer image for )"
+                         r"[^\n]*\n", re.M)
+def strip_pull_noise(crash_output):
+    # Remove `docker run`'s image pull progress (records written before locate_record pulled first)
+    return _PULL_NOISE.sub("", crash_output) if crash_output else crash_output
 def build_db(record_files):
     # Insert locate_record() outputs into the local arvo.db (replacing existing rows for those ids)
     n = 0
     for f in record_files:
         rec = json.load(open(f))
+        rec['crash_output'] = strip_pull_noise(rec.get('crash_output'))
+        # Recompute the commit URL so records written before a reportFix() fix are corrected
+        if rec.get('patch_located') and rec.get('repo_addr') and rec.get('fix_commit') and not rec.get('submodule_bug'):
+            rec['patch_url'] = reportFix(rec['repo_addr'], rec['fix_commit'].split()[-1])
         if arvoRecorded(rec['localId']) and not delete_entry(rec['localId']):
             continue
         if insert_entry(tuple(rec.get(c) for c in DB_COLUMNS)):
