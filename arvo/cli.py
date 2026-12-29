@@ -77,11 +77,15 @@ def cli_locate(localId, image_prefix, out):
     rec = locate_record(localId, image_prefix)
     Path(out).write_text(json.dumps(rec, indent=2))
     print(f"[+] {localId}: patch_located={rec['patch_located']} -> {out}")
-def cli_build_db(record_dir):
+def cli_build_db(record_dir, image_prefix=None, db=None):
     from .Locator import build_db
+    from . import utils_sql
+    if db:
+        utils_sql.DB_PATH = Path(db).resolve()
+        utils_sql.db_init()
     files = sorted(Path(record_dir).glob("*.json"))
-    n = build_db(files)
-    print(f"[+] Inserted {n}/{len(files)} records into {ARVO / 'arvo.db'}")
+    n = build_db(files, image_prefix)
+    print(f"[+] Inserted {n}/{len(files)} records into {utils_sql.DB_PATH}")
 def cli_collect(since, until):
     from datetime import date
     from .utils_meta import getMeta, metaFilter
@@ -129,6 +133,8 @@ def main():
     # build-db
     p_build_db = subparsers.add_parser("build-db", help="Insert `arvo locate` JSON records from a directory into arvo.db")
     p_build_db.add_argument("record_dir", type=str)
+    p_build_db.add_argument("--db", help="Database file to create or update (default: the local arvo.db)")
+    p_build_db.add_argument("--image-prefix", help="Registry path to record for the images, e.g. harbor.presceralabs.ai/arvo-base/arvo (default: where the workers pulled them)")
 
     args = parser.parse_args()
 
@@ -149,7 +155,7 @@ def main():
     elif args.command == 'locate':
         cli_locate(args.localId, args.image_prefix, args.out)
     elif args.command == 'build-db':
-        cli_build_db(args.record_dir)
+        cli_build_db(args.record_dir, args.image_prefix, args.db)
 
 if __name__ == "__main__":
     main()

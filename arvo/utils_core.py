@@ -309,6 +309,18 @@ def fixBuildScript(file,pname):
 
     assert(dft.flush()==True)
     return True
+def buildOnlyLibrary(project_dir,lib):
+    """Leave only `lib` in libyal's Dockerfile and build script. False if they don't look as expected."""
+    script, dockerfile = project_dir/"build.sh", project_dir/"Dockerfile"
+    text, loop = script.read_text(), "for PROJECT in ${SRC}/*;"
+    lines = dockerfile.read_text().split("\n")
+    repo = re.compile(r"^RUN (?:git clone \S+/libyal/(lib\w+)\.git\b|bash -cx 'pushd /src/(lib\w+) ;)")
+    names = [(m.group(1) or m.group(2)) if (m := repo.match(x)) else None for x in lines]
+    if text.count(loop) != 1 or lib not in names:
+        return False
+    script.write_text(text.replace(loop,"for PROJECT in ${SRC}/%s;" % lib))
+    dockerfile.write_text("\n".join(x for x,n in zip(lines,names) if n in (None,lib)))
+    return True
 def skipComponent(pname,itemName):
     itemName = itemName.strip(" ")
     # Special for skia, Skip since they are done by submodule init

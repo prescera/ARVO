@@ -259,6 +259,12 @@ def getArch(localId):
         return 'i386'
     else:
         return 'x86_64'
+def testedLibrary(pname,fuzz_target):
+    """libyal builds ~50 independent libraries one by one (about an hour); each fuzz target
+    <library>_<type>_fuzzer links only its own. Returns that library's name, or None."""
+    if pname == 'libyal' and fuzz_target and fuzz_target.startswith("lib") and "_" in fuzz_target:
+        return fuzz_target.split("_")[0]
+    return None
 def getPname(localId,srcmapCheck=True):
     srcmap,issue = getIssueTuple(localId)
     if not srcmap or not issue:
@@ -277,6 +283,7 @@ def getPname(localId,srcmapCheck=True):
         info1 = json.load(f)
     with open(srcmap[1]) as f:
         info2 = json.load(f)
+    pname = testedLibrary(pname,issue.get('fuzz_target')) or pname
     except_name = "/src/" + pname
     if (except_name in info1) and (except_name in info2) and (info1[except_name]!=info2[except_name]):
         return pname
@@ -486,6 +493,11 @@ def downloadPoc(issue,path,name):
     response = session.get(url)
 
     if response.status_code != 200:
+        return False
+    # Until ~30 days after the fix the testcase is not public, and OSS-Fuzz answers 200 with its
+    # web app page instead. Real testcases are always sent as attachments.
+    if 'attachment' not in response.headers.get('content-disposition', ''):
+        WARN(f"[!] Testcase is not public (yet): {issue['localId']}")
         return False
     reproducer_path.write_bytes(response.content)
     return reproducer_path

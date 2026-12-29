@@ -136,7 +136,11 @@ def parse_oss_fuzz_report(report_text: bytes,localId: int) -> dict:
         "msan": "memory",
         "ubsan": "undefined",
     }
-    fuzz_target = extract(r'(?:Fuzz Target|Fuzz target|Fuzz target binary|Fuzzer):\s*(\S+)','NOTFOUND')
+    # The report's own "Fuzz Target:" line first: a title such as "cmake:xyzFuzzer: Crash in ..." also
+    # matches "Fuzzer:" and would give the crash type
+    fuzz_target = extract(r'(?:Fuzz Target|Fuzz target|Fuzz target binary):[ \t]*(\S+)','NOTFOUND')
+    if fuzz_target == 'NOTFOUND':
+        fuzz_target = extract(r'Fuzzer:\s*(\S+)','NOTFOUND')
     job_parts = res['job_type'].split("_")
     if len(job_parts)==2 or job_parts[1] not in sanitizer_map:
         WARN(f"FAILED to GET sanitizer {localId=} {res['job_type']}")

@@ -53,7 +53,9 @@ def _check_buid_prompt(s):
     INFO("*"*0x20)
     SUCCESS(f"commit: {s}")
     INFO("*"*0x20)
-def checkBuild(commit,localId,pname,poc,tag=None,oss_fuzz_commit=False,submodule_tracker=[]):
+def checkBuild(commit,localId,pname,poc,tag=None,oss_fuzz_commit=False,submodule_tracker=[],cts=None):
+    # Returns True if the PoC does NOT crash, False if it crashes, None if the build failed.
+    # cts: build this srcmap as is (`commit` is then only the name of the logs)
     if type(commit) != str:
         commit = commit[-1]
     _check_buid_prompt(commit)
@@ -61,14 +63,15 @@ def checkBuild(commit,localId,pname,poc,tag=None,oss_fuzz_commit=False,submodule
     srcmap, issue = getIssueTuple(localId)
     # Step2: Prepare(Fake) a srcmap with the new commit
 
-    cts = customSrcmap(srcmap,pname,commit)
+    cts = cts or customSrcmap(srcmap,pname,commit)
     if not cts:
         eventLog(f"{localId=}: Failed to create customSrcmap, where {commit=} && {pname=}")
         return None
 
     # Step3: Try to build/compile the fuzz target
     # We dont need verifyFix=True since we are sure we can checkout the mainComponent
-    build_res = build_from_srcmap(cts,issue,ForceNoErrDump=OSS_ERR / f"{localId}_Compile_{commit}.log",oss_fuzz_commit=oss_fuzz_commit,custom_script=submodule_tracker)
+    build_res = build_from_srcmap(cts,issue,ForceNoErrDump=OSS_ERR / f"{localId}_Compile_{commit}.log",oss_fuzz_commit=oss_fuzz_commit,custom_script=submodule_tracker,
+                                  only_lib=testedLibrary(issue.get('project'),issue.get('fuzz_target')))
     if not poc: # Build only mode
         return leaveRet(build_res,cts.parent)
     if build_res == True:
@@ -183,6 +186,158 @@ def list_commits(localId,pname):
                 return leaveRet(False,gt.repo.parent)
     recentCommit = gt.getRecentCommit(res)
     return leaveRet((res,recentCommit,inclusive),gt.repo.parent)
+#==================================================================
+#
+#                  Search over all repositories
+#
+#==================================================================
+'''
+dichotomy_search only moves the main repo; every other repo stays at its revision in the fixed
+build. If the fix is in one of those, no commit of the main repo ever crashes and the search ends
+at the first one, whatever it is. The functions below handle that case: they merge the commits of
+all repos that changed into one timeline and bisect it, moving the repos together.
+'''
+NOT_SOURCE = ["/src", "/src/aflplusplus", "/src/libfuzzer", "/src/afl", "/src/honggfuzz", "/src/centipede"]
+def loadSrcmaps(localId):
+    res = []
+    for path in getSrcmaps(localId):
+        with open(path) as f:
+            res.append(json.load(f))
+    return res
+def changedRepos(localId):
+    vul, fix = loadSrcmaps(localId)
+    return [x for x in vul if x in fix and x not in NOT_SOURCE and vul[x] != fix[x]]
+def repoCommits(url,rev1,rev2):
+    """[(time, commit)] after rev1 up to rev2, old -> new. Along the first parent, so that every
+    commit is a state the repo was really in; a merged branch is one step."""
+    gt = GitTool(url)
+    res = execute(['git','log','--first-parent','--reverse','--format=%ct %H',f'{rev1}..{rev2}'],gt.repo)
+    if res is False:
+        return leaveRet(False,gt.repo.parent)
+    res = [x.split() for x in res.decode().split("\n") if x.strip()]
+    return leaveRet([(int(t),c) for t,c in res],gt.repo.parent)
+def mergeTimelines(commits):
+    """{repo: [(time, commit)]} -> [(repo, commit)] by time, keeping each repo's own order"""
+    events = []
+    for repo in sorted(commits):
+        latest = 0
+        for i,(t,commit) in enumerate(commits[repo]):
+            latest = max(latest,t)
+            events.append((latest,repo,i,commit))
+    return [(repo,commit) for _,repo,_,commit in sorted(events)]
+def timelineSrcmap(localId,events,n,env,revert=None):
+    """Srcmap with the first n events applied to the vulnerable revisions (revert=(repo,k): only the
+    first k for that repo). Repos without events stay
+    as in the fixed build. The file name's date picks the builder image and build script: those of
+    srcmap `env` (0: vulnerable build, 1: fixed build), the same for every step."""
+    vul, data = loadSrcmaps(localId)
+    for repo in {repo for repo,_ in events}:
+        data[repo] = dict(vul[repo])
+    for i,(repo,commit) in enumerate(events[:n]):
+        if not (revert and revert[0] == repo and i >= revert[1]):
+            data[repo]['rev'] = commit
+    res = tmpDir() / getSrcmaps(localId)[env].name
+    with open(res,'w') as f:
+        f.write(json.dumps(data))
+    return res
+def bisectTimeline(total,crashes,chance=CHANCE_VAL):
+    """Smallest steps (lo, hi) with lo crashing and hi not, and only unbuildable steps in between.
+    crashes(n): True / False / None (does not build). None if the two ends don't differ that way."""
+    if crashes(total) is not False or crashes(0) is not True:
+        return None
+    lo, hi, broken = 0, total, set()
+    while True:
+        mid = (lo+hi)//2
+        todo = [n for n in range(lo+1,hi) if n not in broken]
+        if not todo:
+            return lo, hi
+        n = min(todo,key=lambda x:abs(x-mid))
+        res = crashes(n)
+        if res is None:
+            broken.add(n)
+            chance -= 1
+            if chance == 0:
+                return None
+        elif res:
+            lo = n
+        else:
+            hi = n
+def locateInAllRepos(localId,pname,poc):
+    """Returns "component <path> <url> <commit>[,<commit>...]" or False"""
+    vul, fix = loadSrcmaps(localId)
+    commits = {}
+    issue = getIssueTuple(localId)[1]
+    lib = testedLibrary(issue.get('project'),issue.get('fuzz_target'))
+    for repo in changedRepos(localId):
+        if lib and repo != "/src/"+lib:
+            continue
+        if vul[repo]['type'] != 'git' or fix[repo]['type'] != 'git' or vul[repo]['url'] != fix[repo]['url']:
+            WARN(f"{repo}: not a git repo or moved, kept as in the fixed build")
+            continue
+        _, url, _ = trans_table(repo,vul[repo]['url'],'git')
+        if not url:
+            continue
+        found = repoCommits(url,vul[repo]['rev'],fix[repo]['rev'])
+        if found:
+            commits[repo] = found
+        else:
+            WARN(f"{repo}: can't list its commits, kept as in the fixed build")
+    events = mergeTimelines(commits)
+    if not events:
+        return eventLog(f"[-] {localId}: no commits to search in any repo")
+    dichotomy_log(localId,f"[+] Search over {len(commits)} repos, {len(events)} commits: " +
+                  ", ".join(f"{k} {len(v)}" for k,v in sorted(commits.items())),'bisect')
+    for env in (1,0):
+        known = {}
+        def crashes(n):
+            if n not in known:
+                name = f"all-env{env}-{n:05d}"
+                res = checkBuild(name,localId,pname,poc,'bisect',cts=timelineSrcmap(localId,events,n,env))
+                known[n] = None if res is None else not res
+                last = " ".join(events[n-1]) if n else "all vulnerable"
+                dichotomy_log(localId,f"[+] [{name}] {last}: " +
+                              {None:"Failed to build",True:"Crash",False:"Not Crash"}[known[n]],'bisect')
+            return known[n]
+        res = bisectTimeline(len(events),crashes)
+        if res:
+            break
+        WARN(f"{localId}: the search over all repos failed with build environment {env}")
+    else:
+        return eventLog(f"[-] {localId}: no fix found in any repo")
+    lo, hi = res
+    suspects = events[lo:hi]
+    dichotomy_log(localId,f"[+] Final Result: {suspects}",'bisect')
+    repos = sorted({repo for repo,_ in suspects})
+    if len(repos) > 1:
+        # The steps between don't build: undo each repo's part of them separately
+        guilty = []
+        for i,repo in enumerate(repos):
+            name = f"all-env{env}-{hi:05d}-without{i}"
+            res = checkBuild(name,localId,pname,poc,'bisect',cts=timelineSrcmap(localId,events,hi,env,(repo,lo)))
+            dichotomy_log(localId,f"[+] [{name}] without the last steps of {repo}: " +
+                          {None:"Failed to build",False:"Crash",True:"Not Crash"}[res],'bisect')
+            if res == False:
+                guilty.append(repo)
+        repos = guilty
+    if len(repos) != 1:
+        return eventLog(f"[-] {localId}: can't tell which repo has the fix, steps between don't build: {suspects}")
+    repo = repos[0]
+    suspects = [x for x in suspects if x[0] == repo]
+    _, url, _ = trans_table(repo,fix[repo]['url'],'git')
+    return f"component {repo} {url} {','.join(c for _,c in suspects)}"
+def fixOutsideMain(localId,pname,poc):
+    """Builds only the main repo at its vulnerable revision, the others as fixed. True: the bug is gone,
+    so its fix is in another repo. False: it is still there, so the main repo has the fix. None: unknown."""
+    if not [x for x in changedRepos(localId) if x != "/src/"+pname]:
+        return False
+    info1, info2 = get_projectInfo(localId,pname)
+    if info1['url'] != info2['url']:
+        return None
+    res = checkBuild(info1['rev'],localId,pname,poc,'bisect')
+    dichotomy_log(localId,f"[+] Main repo vulnerable, others fixed: " +
+                  {None:"Failed to build",False:"Crash",True:"Not Crash"}[res],'bisect')
+    return res
+
 def vulCommit(localId,retryChance=None,hint=None):
     global CHANCE, TURBO, CHANCE_VAL
     CHANCE = CHANCE_VAL if not retryChance else retryChance
@@ -197,15 +352,6 @@ def vulCommit(localId,retryChance=None,hint=None):
     pname   = getPname(localId)
     if pname == False:
         return False
-    commits = list_commits(localId,pname)
-    
-    if commits == False:
-        return eventLog(f"\t[-] vulCommit {localId}: Failed to list commits")
-    commits, TURBO, inclusive = commits
-    if len(commits)<=1:
-        return eventLog(f"\t[-] vulCommit {localId}: Found {len(commits)} commit, which is abnormal")
-    
-    commits = commits[1:] if inclusive else commits
     poc = getPoc(localId,issue)
     if not poc:
         return eventLog(f"\t[-] vulCommit {localId}: Failed to download the PoC")
@@ -214,11 +360,26 @@ def vulCommit(localId,retryChance=None,hint=None):
     if log.exists():
         shutil.rmtree(log)
     log.mkdir(parents=True)
+    outside = None if hint else fixOutsideMain(localId,pname,poc)
+    if outside:
+        return leaveRet(locateInAllRepos(localId,pname,poc),poc.parent)
+    commits = list_commits(localId,pname)
+    if commits == False:
+        return leaveRet(eventLog(f"\t[-] vulCommit {localId}: Failed to list commits"),poc.parent)
+    commits, TURBO, inclusive = commits
+    if len(commits)<=1:
+        return leaveRet(eventLog(f"\t[-] vulCommit {localId}: Found {len(commits)} commit, which is abnormal"),poc.parent)
+    commits = commits[1:] if inclusive else commits
     if hint:
         # Feature for debugging submodule tracker 
         target_commit = hint
     else:
+        first = commits[0]
         target_commit = dichotomy_search(commits,localId,pname,poc,'bisect')
+        # Ending at the first commit means nothing in the main repo was seen to crash
+        found = target_commit if isinstance(target_commit,list) else [target_commit]
+        if outside is None and first in found and [x for x in changedRepos(localId) if x != "/src/"+pname]:
+            return leaveRet(locateInAllRepos(localId,pname,poc),poc.parent)
     # Get the gt
     if isinstance(target_commit,list):
         ifsub = False
@@ -468,7 +629,12 @@ def fileReport(localId,fix_commit):
     fix_commit = fix_commit[-1] if type(fix_commit) != str else fix_commit
     res = dict()
     res['submodule_bug'] = False
-    if "submodule" in fix_commit:
+    if fix_commit.startswith("component "):   # locateInAllRepos: a repo of its own, not a submodule
+        _, _, vulComponentUrl, fix_commit = fix_commit.split(" ")
+        fix_commits = fix_commit.split(",")
+        fix_commit  = fix_commits[-1]
+        fix_commits = fix_commits if len(fix_commits) > 1 else fix_commit
+    elif "submodule" in fix_commit:
         vulComponentUrl,fix_commit = fix_commit.split(" ")[1:]
         fix_commits  = fix_commit
         res['submodule_bug'] = True
@@ -935,12 +1101,16 @@ _PULL_NOISE = re.compile(r"[^\n]*(Unable to find image '[^']*' locally|: Pulling
 def strip_pull_noise(crash_output):
     # Remove `docker run`'s image pull progress (records written before locate_record pulled first)
     return _PULL_NOISE.sub("", crash_output) if crash_output else crash_output
-def build_db(record_files):
-    # Insert locate_record() outputs into the local arvo.db (replacing existing rows for those ids)
+def build_db(record_files, image_prefix=None):
+    # Insert locate_record() outputs into the local arvo.db (replacing existing rows for those ids).
+    # image_prefix: record this registry path for the images instead of the one the workers pulled from
     n = 0
     for f in record_files:
         rec = json.load(open(f))
         rec['crash_output'] = strip_pull_noise(rec.get('crash_output'))
+        if image_prefix:
+            for tag in ('vul', 'fix'):
+                rec[f'reproducer_{tag}'] = f"docker run --rm -it {image_prefix}:{rec['localId']}-{tag} arvo"
         # Recompute the commit URL so records written before a reportFix() fix are corrected
         if rec.get('patch_located') and rec.get('repo_addr') and rec.get('fix_commit') and not rec.get('submodule_bug'):
             rec['patch_url'] = reportFix(rec['repo_addr'], rec['fix_commit'].split()[-1])

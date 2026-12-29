@@ -79,7 +79,7 @@ def reproducerPrepareOssFuzz(project_name,commit_date):
         eventLog(f"[-] reproducerPrepareOssFuzz {project_name}: Fail to locate the project")
         return leaveRet(False,tmp_dir)
     return (tmp_dir, proj_dir)
-def build_from_srcmap(srcmap,issue,replace_dep=None,save_img=False,verifyFix=False,ForceNoErrDump=False,patches=None,oss_fuzz_commit=False,custom_script=[]):
+def build_from_srcmap(srcmap,issue,replace_dep=None,save_img=False,verifyFix=False,ForceNoErrDump=False,patches=None,oss_fuzz_commit=False,custom_script=[],only_lib=None):
     # Get Basic Information
     fuzzer_info = issue['job_type'].split("_")
     engine      = fuzzer_info[0]
@@ -97,9 +97,9 @@ def build_from_srcmap(srcmap,issue,replace_dep=None,save_img=False,verifyFix=Fal
     return build_fuzzer_with_source(issue['issue']['localId'],issue['project'],
             srcmap,sanitizer,engine,arch,commit_date,replace_dep=replace_dep,
             save_img=save_img,verifyFix=verifyFix, 
-            ForceNoErrDump = ForceNoErrDump,patches=patches,oss_fuzz_commit=oss_fuzz_commit,custom_script=custom_script)
+            ForceNoErrDump = ForceNoErrDump,patches=patches,oss_fuzz_commit=oss_fuzz_commit,custom_script=custom_script,only_lib=only_lib)
 def build_fuzzer_with_source(localId,project_name,srcmap,sanitizer,engine,arch,commit_date,replace_dep=None,\
-    save_img=False,verifyFix=False,ForceNoErrDump = False,patches=None,oss_fuzz_commit=False,custom_script=[]):
+    save_img=False,verifyFix=False,ForceNoErrDump = False,patches=None,oss_fuzz_commit=False,custom_script=[],only_lib=None):
     # Build source_dir
         
     srcmap_items = json.loads(open(srcmap).read())
@@ -263,6 +263,8 @@ def build_fuzzer_with_source(localId,project_name,srcmap,sanitizer,engine,arch,c
     if not fixBuildScript(project_dir/"build.sh",project_name):
         eventLog(f"Fail to Fix Build.sh, {localId}")
         return leaveRet(False,[tmp_dir,source_dir])
+    if only_lib and not buildOnlyLibrary(project_dir,only_lib):
+        WARN(f"[!] {localId}: can't limit the build to {only_lib}, building everything")
     if patches: 
         doPatchMain(localId,dockerfile,patches) # Only used in special mode
     # Used for AIxCC Target Gen
